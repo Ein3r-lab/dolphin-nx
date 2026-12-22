@@ -993,6 +993,7 @@ struct Game
   std::shared_ptr<const UICommon::GameFile> metadata;
   std::string path;
   std::string title;
+  std::string sort_title;
   // Stable launcher identity: it never contains the path, so it survives a rename or a new umsN:
   // alias.
   std::string key;
@@ -2214,7 +2215,7 @@ private:
   void ReloadCover(Game* game);
   void ReloadBackground(Game* game);
   void InstallBackground(Game* game, SDL_Texture* texture);
-  void EvictCover();
+  void MakeRoomForCover();
   std::string CoverPath(const Game& game) const;
   std::string BackgroundPath(const Game& game) const;
   std::string ArtworkKey(const Game& game, std::string_view field) const;
@@ -2240,7 +2241,17 @@ private:
   int GridPageSize() const;
   int GridNavigate(int selection, int dx, int dy) const;
   int GridPage(int selection, int direction) const;
-  std::vector<SDL_FRect> GridRects() const;
+  struct CoverGrid
+  {
+    float x, y, width, height, step_x, step_y;
+    int columns;
+
+    SDL_FRect operator[](int slot) const
+    {
+      return {x + slot % columns * step_x, y + slot / columns * step_y, width, height};
+    }
+  };
+  CoverGrid GridRects() const;
   int GridHitTest(int x, int y, int page_start) const;
 
   void RunSettings(const std::vector<SettingsCategory>& pages, const Game* game);
@@ -5518,6 +5529,7 @@ void Launcher::PumpGameScan()
     {
       game.title = alias;
     }
+    game.sort_title = Lower(game.title);
     game.played = m_store.GetInt("Recent/" + game.key, 0);
     game.has_game_config = RegularFileExists(GameIniPath(game));
 
@@ -5570,9 +5582,13 @@ void Launcher::PumpGameScan()
   }
 
   bool queue_empty = false;
+  bool complete = false;
   {
     std::lock_guard lock(state->mutex);
+    // The worker must take this lock to publish. Check completion before releasing it so a
+    // final batch cannot arrive between the empty check and the decision to end the scan.
     queue_empty = state->ready.empty();
+    complete = state->complete.load(std::memory_order_acquire);
   }
   if (!queue_empty)
   {
@@ -5581,7 +5597,7 @@ void Launcher::PumpGameScan()
     wake.user.code = 0x444c5343;
     SDL_PushEvent(&wake);
   }
-  if (!state->complete.load(std::memory_order_acquire) || !queue_empty)
+  if (!complete || !queue_empty)
     return;
   if (m_library_scan_thread.joinable())
     m_library_scan_thread.join();
@@ -5602,8 +5618,9 @@ void Launcher::ScanGames()
 void Launcher::SortGames()
 {
   std::ranges::sort(m_games, [](const Game& left, const Game& right) {
-    const std::string left_title = Lower(left.title), right_title = Lower(right.title);
-    return left_title != right_title ? left_title < right_title : left.key < right.key;
+    if (left.sort_title != right.sort_title)
+      return left.sort_title < right.sort_title;
+    return left.key < right.key;
   });
   RebuildVisibleGames();
 }
@@ -6385,11 +6402,7 @@ void Launcher::PumpCoverDecodeResults()
       InstallBackground(&*game, texture);
       continue;
     }
-    if (std::ranges::count_if(m_games, [](const Game& item) { return item.cover != nullptr; }) >=
-        COVER_CACHE_LIMIT)
-    {
-      EvictCover();
-    }
+    MakeRoomForCover();
     game->cover = texture;
     game->cover_use = ++m_cover_use;
     game->cover_loaded_at = SDL_GetTicks();
@@ -6437,15 +6450,19 @@ SDL_Texture* Launcher::LoadScaledTexture(const std::string& path, int width, int
   return texture;
 }
 
-void Launcher::EvictCover()
+void Launcher::MakeRoomForCover()
 {
+  int resident = 0;
   Game* victim = nullptr;
   for (Game& game : m_games)
   {
-    if (game.cover && (!victim || game.cover_use < victim->cover_use))
+    if (!game.cover)
+      continue;
+    ++resident;
+    if (!victim || game.cover_use < victim->cover_use)
       victim = &game;
   }
-  if (!victim)
+  if (resident < COVER_CACHE_LIMIT || !victim)
     return;
   SDL_DestroyTexture(victim->cover);
   victim->cover = nullptr;
@@ -6759,6 +6776,9 @@ int Launcher::VisibleIndexForKey(std::string_view key) const
 // Where the cursor starts: on the game played last.
 int Launcher::LastPlayedIndex() const
 {
+  // RebuildVisibleGames already sorts recent games by descending play time.
+  if (m_library_view == LibraryView::Recent)
+    return 0;
   int best = 0;
   for (int index = 1; index < static_cast<int>(m_visible_games.size()); ++index)
   {
@@ -6931,7 +6951,7 @@ int Launcher::GridPage(int selection, int direction) const
 }
 
 // Where the covers of a library page are.
-std::vector<SDL_FRect> Launcher::GridRects() const
+Launcher::CoverGrid Launcher::GridRects() const
 {
   constexpr float ROW_GAP = 16;
   float gap = 28;
@@ -6951,21 +6971,15 @@ std::vector<SDL_FRect> Launcher::GridRects() const
   const float x = (m_width - columns * cover_width - (columns - 1) * gap) / 2;
   const float y =
       top + std::max(0.0f, (height - rows * (cover_height + title) - (rows - 1) * ROW_GAP) / 2);
-  std::vector<SDL_FRect> rects;
-  for (int index = 0; index < columns * rows; ++index)
-  {
-    rects.push_back({x + index % columns * (cover_width + gap),
-                     y + index / columns * (cover_height + title + ROW_GAP), cover_width,
-                     cover_height});
-  }
-  return rects;
+  return {x, y, cover_width, cover_height, cover_width + gap, cover_height + title + ROW_GAP,
+          columns};
 }
 
 // The game at a point, or -1.
 int Launcher::GridHitTest(int x, int y, int page_start) const
 {
   const bool recent = m_library_view == LibraryView::Recent;
-  const std::vector<SDL_FRect> rects = recent ? std::vector<SDL_FRect>{} : GridRects();
+  const CoverGrid rects = recent ? CoverGrid{} : GridRects();
   const int count = static_cast<int>(m_visible_games.size());
   for (int slot = 0; slot < GridPageSize() && page_start + slot < count; ++slot)
   {
@@ -6995,7 +7009,7 @@ void Launcher::DrawLibrary(int selection)
   DrawLibraryHeader();
   if (!count)
     DrawLibraryEmpty();
-  const std::vector<SDL_FRect> rects = recent ? std::vector<SDL_FRect>{} : GridRects();
+  const CoverGrid rects = recent ? CoverGrid{} : GridRects();
   for (int slot = 0; slot < per_page && page_start + slot < count; ++slot)
   {
     const int index = page_start + slot;
@@ -16799,6 +16813,7 @@ void Launcher::PerGameMenu(Game* game, bool* launch, bool* rescan)
         if (PromptText("Rename game", game->title, &title, false, false))
         {
           game->title = title;
+          game->sort_title = Lower(game->title);
           if (!game->installed_nand)
             game->config_override_path = EntryGameIniPath(*game);
           m_store.Set("Alias/" + game->key, title);
