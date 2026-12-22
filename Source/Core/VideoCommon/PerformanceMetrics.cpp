@@ -120,6 +120,16 @@ void PerformanceMetrics::DrawImGuiStats(const float backbuffer_scale)
   m_vps_counter.UpdateStats();
   m_fps_counter.UpdateStats();
 
+#ifdef __SWITCH__
+  // Keep draining both timing queues even when there is no stats window to lay out.
+  if (!g_ActiveConfig.bShowGraphs && !g_ActiveConfig.bShowSpeed && !g_ActiveConfig.bShowFPS &&
+      !g_ActiveConfig.bShowFTimes && !g_ActiveConfig.bShowVPS && !g_ActiveConfig.bShowVTimes &&
+      !g_ActiveConfig.bShowInternalResolution)
+  {
+    return;
+  }
+#endif
+
   const bool movable_overlays = Config::Get(Config::GFX_MOVABLE_PERFORMANCE_METRICS);
   const int movable_flag = movable_overlays ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoMove;
 
@@ -311,7 +321,15 @@ void PerformanceMetrics::DrawImGuiStats(const float backbuffer_scale)
         window_x -= ImGui::GetWindowWidth() + window_padding;
       clamp_window_position();
       if (g_ActiveConfig.bShowFPS)
-        ImGui::TextColored(ImVec4(r, g, b, 1.0f), "FPS:%7.2lf", fps);
+      {
+#ifdef __SWITCH__
+        // A game's native frame rate alone cannot tell us if it is running at full speed.
+        if (!g_ActiveConfig.bShowSpeed)
+          ImGui::TextColored(ImVec4(r, g, b, 1.0f), "FPS: %.2f  Speed: %.0f%%", fps, 100.0 * speed);
+        else
+#endif
+          ImGui::TextColored(ImVec4(r, g, b, 1.0f), "FPS:%7.2lf", fps);
+      }
       if (g_ActiveConfig.bShowFTimes)
       {
         ImGui::TextColored(ImVec4(r, g, b, 1.0f), "dt:%6.2lfms",

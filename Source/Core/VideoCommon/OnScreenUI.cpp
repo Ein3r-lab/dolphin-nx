@@ -283,6 +283,18 @@ void OnScreenUI::DrawImGui()
   g_gfx->SetViewport(0.0f, 0.0f, static_cast<float>(m_backbuffer_width),
                      static_cast<float>(m_backbuffer_height), 0.0f, 1.0f);
 
+#ifdef __SWITCH__
+  // With the OSD hidden most frames have no UI commands. Preserve the full viewport and
+  // scissor for presentation without binding the overlay pipeline or uploading uniforms.
+  if (draw_data->CmdListsCount == 0)
+  {
+    g_gfx->SetScissorRect(g_gfx->ConvertFramebufferRectangle(
+        MathUtil::Rectangle<int>(0, 0, m_backbuffer_width, m_backbuffer_height),
+        g_gfx->GetCurrentFramebuffer()));
+    return;
+  }
+#endif
+
   // Uniform buffer for draws.
   struct ImGuiUbo
   {
